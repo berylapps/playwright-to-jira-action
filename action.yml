@@ -1,0 +1,79 @@
+name: 'ForgeQA Playwright & JUnit to Jira'
+description: 'Merge sharded Playwright JSON or JUnit XML reports, auto-slim attachments, upload to Jira Cloud via zero-egress Forge Static Web Triggers, and optionally post an auto-updating PR summary comment.'
+author: 'ForgeQA'
+branding:
+  icon: 'check-circle'
+  color: 'blue'
+inputs:
+  webtrigger-url:
+    description: 'Static Forge Web Trigger URL copied from ForgeQA in Jira.'
+    required: true
+  webhook-token:
+    description: 'Per-project ForgeQA webhook token stored in GitHub Secrets.'
+    required: true
+  project-key:
+    description: 'Target Jira project key (e.g. SAM1, PAY, QA).'
+    required: true
+  report-path:
+    description: 'File path, comma/newline list, or glob pattern (e.g. playwright-report/shard-*.json) to Playwright JSON or JUnit XML report(s).'
+    required: true
+  format:
+    description: 'Report format: playwright-json or junit-xml.'
+    required: false
+    default: 'playwright-json'
+  run-name:
+    description: 'Optional display name for this CI test run in Jira.'
+    required: false
+    default: ''
+  branch:
+    description: 'Git branch name (defaults to GITHUB_REF_NAME).'
+    required: false
+    default: ''
+  commit-sha:
+    description: 'Git commit SHA (defaults to GITHUB_SHA).'
+    required: false
+    default: ''
+  auth-mode:
+    description: 'Authentication header mode: hmac (default, X-ForgeQA-Signature) or bearer.'
+    required: false
+    default: 'hmac'
+  fail-on-error:
+    description: 'Fail the GitHub Actions step if upload to Jira returns an error (true/false).'
+    required: false
+    default: 'false'
+  github-token:
+    description: 'Optional GitHub token (e.g. secrets.GITHUB_TOKEN) to create or update a PR test report comment.'
+    required: false
+    default: ''
+  pr-number:
+    description: 'Optional Pull Request number override (auto-detected from GITHUB_EVENT_PATH or GITHUB_REF).'
+    required: false
+    default: ''
+  comment-on-pr:
+    description: 'Enable or disable automatic PR comment when github-token is supplied (true/false).'
+    required: false
+    default: 'true'
+  github-api-url:
+    description: 'Optional GitHub REST API base URL override (defaults to GITHUB_API_URL or https://api.github.com).'
+    required: false
+    default: ''
+outputs:
+  status-code:
+    description: 'HTTP status code returned by the ForgeQA Static Web Trigger.'
+  total-tests:
+    description: 'Total tests parsed locally from the merged report.'
+  passed:
+    description: 'Number of passed tests.'
+  failed:
+    description: 'Number of failed tests.'
+  skipped:
+    description: 'Number of skipped tests.'
+  shards-merged:
+    description: 'Number of report shard files merged before upload.'
+  payload-bytes:
+    description: 'Final slimmed UTF-8 byte size uploaded to Forge.'
+  pr-comment-action:
+    description: 'PR comment outcome: created, updated, skipped, or error.'
+runs:
+  using: 'node20'
+  main: 'index.mjs'
