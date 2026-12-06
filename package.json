@@ -1,0 +1,14 @@
+{
+  "name": "forgeqa-upload",
+  "version": "1.5.0",
+  "description": "Zero-dependency universal CLI & GitHub Action to upload Playwright JSON and JUnit XML test reports into ForgeQA (Runs on Atlassian Jira).",
+  "type": "module",
+  "main": "./index.mjs",
+  "bin": {
+    "forgeqa-upload": "./cli.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

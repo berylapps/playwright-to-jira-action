@@ -4,6 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const MAX_FORGE_PAYLOAD_BYTES = 950 * 1024; // Safety margin below Forge's 1 MiB Web Trigger limit
+export const CHUNK_SAFE_BYTES = 850 * 1024;
+export const CHUNK_MAX_TESTS = 150;
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*m/g;
 const JIRA_KEY_RE = /(?<![A-Za-z0-9-])([A-Z][A-Z0-9]{1,9}-\d+)(?![A-Za-z0-9-])/g;
 
@@ -202,6 +204,18 @@ export function slimPlaywrightReport(mergedReport, ciMeta = {}, maxErrorChars = 
             if (compactErr) {
               resOut.error = compactErr;
             }
+            if (Array.isArray(r?.attachments) && r.attachments.length > 0) {
+              const urlAttachments = r.attachments
+                .filter((a) => typeof a?.path === 'string' && /^https?:\/\//i.test(a.path.trim()))
+                .slice(0, 3)
+                .map((a) => ({
+                  name: String(a.name ?? 'artifact').slice(0, 64),
+                  path: a.path.trim().slice(0, 512)
+                }));
+              if (urlAttachments.length > 0) {
+                resOut.attachments = urlAttachments;
+              }
+            }
             return resOut;
           });
           return testOut;
@@ -239,6 +253,83 @@ export function mergePlaywrightReports(rawPayloads) {
     }
   }
   return { suites: mergedSuites };
+}
+
+/**
+ * Splits a slimmed Playwright JSON report into safe chunks (<= maxTestsPerChunk tests
+ * and <= maxBytes bytes each) so 500–2000+ test enterprise suites never hit Forge's
+ * 1 MiB Web Trigger payload cap or 25s invocation timeout.
+ */
+export function splitPlaywrightIntoChunks(
+  slimReport,
+  { maxBytes = CHUNK_SAFE_BYTES, maxTestsPerChunk = CHUNK_MAX_TESTS } = {}
+) {
+  const flatItems = [];
+  const collect = (suite, prefix = []) => {
+    const nextPrefix = suite?.title ? [...prefix, suite.title] : prefix;
+    for (const spec of suite?.specs ?? []) {
+      const testCount = Array.isArray(spec?.tests) && spec.tests.length > 0 ? spec.tests.length : 1;
+      flatItems.push({
+        suiteTitle: nextPrefix.join(' > '),
+        suiteFile: spec?.file || suite?.file || undefined,
+        spec,
+        testCount
+      });
+    }
+    for (const child of suite?.suites ?? []) {
+      collect(child, nextPrefix);
+    }
+  };
+  for (const root of slimReport?.suites ?? []) {
+    collect(root, []);
+  }
+
+  const totalTests = flatItems.reduce((sum, item) => sum + item.testCount, 0);
+  const fullJson = JSON.stringify(slimReport);
+  if (totalTests <= maxTestsPerChunk && Buffer.byteLength(fullJson, 'utf8') <= maxBytes) {
+    return [slimReport];
+  }
+
+  const chunks = [];
+  let currentSuites = [];
+  let currentTestCount = 0;
+
+  const flushChunk = () => {
+    if (currentSuites.length === 0) return;
+    chunks.push({
+      forgeqaMeta: slimReport.forgeqaMeta,
+      suites: currentSuites
+    });
+    currentSuites = [];
+    currentTestCount = 0;
+  };
+
+  for (const item of flatItems) {
+    const suiteNode = {
+      ...(item.suiteTitle ? { title: item.suiteTitle } : {}),
+      ...(item.suiteFile ? { file: item.suiteFile } : {}),
+      specs: [item.spec]
+    };
+
+    const tentativeSuites = [...currentSuites, suiteNode];
+    const tentativeBytes = Buffer.byteLength(
+      JSON.stringify({ forgeqaMeta: slimReport.forgeqaMeta, suites: tentativeSuites }),
+      'utf8'
+    );
+
+    if (
+      currentSuites.length > 0 &&
+      (currentTestCount + item.testCount > maxTestsPerChunk || tentativeBytes > maxBytes)
+    ) {
+      flushChunk();
+    }
+
+    currentSuites.push(suiteNode);
+    currentTestCount += item.testCount;
+  }
+
+  flushChunk();
+  return chunks.length > 0 ? chunks : [slimReport];
 }
 
 export function mergeJunitReports(rawPayloads) {
@@ -562,60 +653,108 @@ export async function runAction(options = {}) {
   const rawTotalBytes = rawPayloads.reduce((sum, body) => sum + Buffer.byteLength(body, 'utf8'), 0);
 
   const serverUrl = (env.GITHUB_SERVER_URL || 'https://github.com').replace(/\/$/, '');
-  const repository = env.GITHUB_REPOSITORY || '';
+  const repository = env.GITHUB_REPOSITORY || env.CI_PROJECT_PATH || '';
+  const detectedRunUrl =
+    options.runUrl ||
+    (repository && env.GITHUB_RUN_ID ? `${serverUrl}/${repository}/actions/runs/${env.GITHUB_RUN_ID}` : '') ||
+    env.CI_PIPELINE_URL ||
+    env.BUILD_URL ||
+    '';
   const ciMeta = {
     repository,
-    runNumber: env.GITHUB_RUN_NUMBER || '',
-    runUrl: repository && env.GITHUB_RUN_ID ? `${serverUrl}/${repository}/actions/runs/${env.GITHUB_RUN_ID}` : '',
-    prUrl: repository && prNumber ? `${serverUrl}/${repository}/pull/${prNumber}` : '',
+    runNumber: env.GITHUB_RUN_NUMBER || env.CI_PIPELINE_IID || env.BITBUCKET_BUILD_NUMBER || env.BUILD_NUMBER || '',
+    runUrl: detectedRunUrl,
+    prUrl: options.prUrl || (repository && prNumber ? `${serverUrl}/${repository}/pull/${prNumber}` : ''),
     commitUrl: repository && commitSha ? `${serverUrl}/${repository}/commit/${commitSha}` : '',
     shardedFiles: matchedFiles.length
   };
 
-  let uploadBody;
+  let chunkBodies = [];
+  let stats;
+  let runBatchId = options.runBatchId ?? getInput(env, 'run-batch-id') ?? '';
+
   if (format === 'playwright-json') {
     const merged = mergePlaywrightReports(rawPayloads);
-    uploadBody = JSON.stringify(slimPlaywrightReport(merged, ciMeta, 1800));
-    if (Buffer.byteLength(uploadBody, 'utf8') > MAX_FORGE_PAYLOAD_BYTES) {
-      uploadBody = JSON.stringify(slimPlaywrightReport(merged, ciMeta, 400));
+    let slimmedObj = slimPlaywrightReport(merged, ciMeta, 1800);
+    stats = summarizeReport('playwright-json', JSON.stringify(slimmedObj));
+    let chunkObjects = splitPlaywrightIntoChunks(slimmedObj, {
+      maxBytes: options.maxChunkBytes ?? CHUNK_SAFE_BYTES,
+      maxTestsPerChunk: options.maxTestsPerChunk ?? CHUNK_MAX_TESTS
+    });
+    if (chunkObjects.some((c) => Buffer.byteLength(JSON.stringify(c), 'utf8') > MAX_FORGE_PAYLOAD_BYTES)) {
+      slimmedObj = slimPlaywrightReport(merged, ciMeta, 400);
+      chunkObjects = splitPlaywrightIntoChunks(slimmedObj, {
+        maxBytes: options.maxChunkBytes ?? CHUNK_SAFE_BYTES,
+        maxTestsPerChunk: options.maxTestsPerChunk ?? CHUNK_MAX_TESTS
+      });
+    }
+    chunkBodies = chunkObjects.map((c) => JSON.stringify(c));
+    if (chunkBodies.length > 1 && !runBatchId) {
+      runBatchId = `batch_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     }
   } else {
-    uploadBody = mergeJunitReports(rawPayloads);
+    const mergedXml = mergeJunitReports(rawPayloads);
+    const xmlBytes = Buffer.byteLength(mergedXml, 'utf8');
+    if (xmlBytes > MAX_FORGE_PAYLOAD_BYTES) {
+      throw new Error(
+        `Report payload (${xmlBytes} bytes after slimming) exceeds Forge Web Trigger safety limit (${MAX_FORGE_PAYLOAD_BYTES} bytes). Split sharded reports across multiple upload steps.`
+      );
+    }
+    stats = summarizeReport('junit-xml', mergedXml);
+    chunkBodies = [mergedXml];
   }
 
-  const byteLength = Buffer.byteLength(uploadBody, 'utf8');
-  if (byteLength > MAX_FORGE_PAYLOAD_BYTES) {
-    throw new Error(
-      `Report payload (${byteLength} bytes after slimming) exceeds Forge Web Trigger safety limit (${MAX_FORGE_PAYLOAD_BYTES} bytes). Split sharded reports across multiple upload steps.`
-    );
+  for (const cb of chunkBodies) {
+    const cbLen = Buffer.byteLength(cb, 'utf8');
+    if (cbLen > MAX_FORGE_PAYLOAD_BYTES) {
+      throw new Error(
+        `Report chunk (${cbLen} bytes) exceeds Forge Web Trigger safety limit (${MAX_FORGE_PAYLOAD_BYTES} bytes).`
+      );
+    }
   }
 
-  const stats = summarizeReport(format, uploadBody);
+  const byteLength = chunkBodies.reduce((sum, cb) => sum + Buffer.byteLength(cb, 'utf8'), 0);
+  const totalChunks = chunkBodies.length;
+  let allOk = true;
+  let statusCode = 200;
+  let responseText = '';
 
-  const url = new URL(webtriggerUrl);
-  url.searchParams.set('projectKey', projectKey);
-  url.searchParams.set('format', format);
-  url.searchParams.set('runName', runName);
-  if (branch) url.searchParams.set('branch', branch);
-  if (commitSha) url.searchParams.set('commitSha', commitSha);
+  for (let idx = 0; idx < totalChunks; idx += 1) {
+    const chunkBody = chunkBodies[idx];
+    const url = new URL(webtriggerUrl);
+    url.searchParams.set('projectKey', projectKey);
+    url.searchParams.set('format', format);
+    url.searchParams.set('runName', runName);
+    if (branch) url.searchParams.set('branch', branch);
+    if (commitSha) url.searchParams.set('commitSha', commitSha);
+    if (runBatchId) {
+      url.searchParams.set('runBatchId', runBatchId);
+      url.searchParams.set('chunkIndex', String(idx + 1));
+      url.searchParams.set('totalChunks', String(totalChunks));
+    }
 
-  const headers = {
-    'Content-Type': format === 'junit-xml' ? 'application/xml' : 'application/json'
-  };
-  if (authMode === 'bearer') {
-    headers.Authorization = `Bearer ${webhookToken}`;
-  } else {
-    headers['X-ForgeQA-Signature'] = computeHmacSignature(webhookToken, uploadBody);
+    const headers = {
+      'Content-Type': format === 'junit-xml' ? 'application/xml' : 'application/json'
+    };
+    if (authMode === 'bearer') {
+      headers.Authorization = `Bearer ${webhookToken}`;
+    } else {
+      headers['X-ForgeQA-Signature'] = computeHmacSignature(webhookToken, chunkBody);
+    }
+
+    const response = await fetchImpl(url.toString(), {
+      method: 'POST',
+      headers,
+      body: chunkBody
+    });
+
+    responseText = await response.text();
+    statusCode = response.status;
+    if (!response.ok) {
+      allOk = false;
+      break;
+    }
   }
-
-  const response = await fetchImpl(url.toString(), {
-    method: 'POST',
-    headers,
-    body: uploadBody
-  });
-
-  const responseText = await response.text();
-  const statusCode = response.status;
 
   let prComment = { action: 'skipped', commentId: null, statusCode: null };
   if (commentOnPr && githubToken && repository && prNumber) {
@@ -650,6 +789,8 @@ export async function runAction(options = {}) {
     failed: stats.failed,
     skipped: stats.skipped,
     'shards-merged': matchedFiles.length,
+    'chunks-uploaded': totalChunks,
+    'run-batch-id': runBatchId,
     'payload-bytes': byteLength,
     'pr-comment-action': prComment.action
   });
@@ -663,16 +804,18 @@ export async function runAction(options = {}) {
     statusCode
   });
 
-  if (!response.ok && failOnError) {
+  if (!allOk && failOnError) {
     throw new Error(`ForgeQA upload failed with HTTP ${statusCode}: ${responseText}`);
   }
 
   return {
-    ok: response.ok,
+    ok: allOk,
     statusCode,
     responseText,
     stats,
     shardsMerged: matchedFiles.length,
+    chunksUploaded: totalChunks,
+    runBatchId: runBatchId || null,
     rawTotalBytes,
     payloadBytes: byteLength,
     prComment

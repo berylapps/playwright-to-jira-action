@@ -70,6 +70,10 @@ outputs:
     description: 'Number of skipped tests.'
   shards-merged:
     description: 'Number of report shard files merged before upload.'
+  chunks-uploaded:
+    description: 'Number of auto-chunked HTTP requests uploaded to ForgeQA (1 for standard suites, >1 for >150 tests or >850 KiB).'
+  run-batch-id:
+    description: 'Shared batch identifier used to merge multi-chunk uploads into a single Jira CI Run.'
   payload-bytes:
     description: 'Final slimmed UTF-8 byte size uploaded to Forge.'
   pr-comment-action:
