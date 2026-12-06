@@ -11,6 +11,7 @@ import {
   resolveReportFiles,
   runAction
 } from '../index.mjs';
+import { runCli } from '../cli.mjs';
 
 function startMockForgeServer(expectedToken) {
   return new Promise((resolve) => {
@@ -483,6 +484,141 @@ test('5. Creates and idempotently updates GitHub PR battle-report comment via na
   } finally {
     await forgeServer.close();
     await ghServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('6. Auto-chunks 320-test Playwright suite into 3 HMAC-signed sequential batches and preserves retries', async () => {
+  const token = 'fqa_chunk_secret_1234567890';
+  const server = await startMockForgeServer(token);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'forgeqa-chunk-'));
+  const reportPath = path.join(tmpDir, 'large-suite.json');
+
+  const specs = Array.from({ length: 320 }, (_, i) => ({
+    title: `handles enterprise case #${i + 1} @SAM1-7`,
+    file: 'tests/enterprise.spec.ts',
+    tests: [
+      {
+        projectName: 'chromium',
+        results:
+          i === 0
+            ? [
+                { status: 'failed', duration: 1200, error: { message: 'Transient socket hangup' } },
+                { status: 'passed', duration: 600, retry: 1 }
+              ]
+            : [{ status: 'passed', duration: 180 }]
+      }
+    ]
+  }));
+
+  fs.writeFileSync(
+    reportPath,
+    JSON.stringify({ suites: [{ title: 'enterprise.spec.ts', file: 'tests/enterprise.spec.ts', specs }] }),
+    'utf8'
+  );
+
+  try {
+    const res = await runAction({
+      env: {
+        INPUT_WEBTRIGGER_URL: server.url,
+        INPUT_WEBHOOK_TOKEN: token,
+        INPUT_PROJECT_KEY: 'SAM1',
+        INPUT_REPORT_PATH: reportPath,
+        INPUT_RUN_NAME: 'Enterprise 320-Test Suite'
+      }
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.stats.total, 320);
+    assert.equal(res.chunksUploaded, 3);
+    assert.ok(res.runBatchId && res.runBatchId.startsWith('batch_'));
+    assert.equal(server.received.length, 3);
+
+    const batchIds = new Set(server.received.map((r) => r.searchParams.runBatchId));
+    assert.equal(batchIds.size, 1);
+    assert.deepEqual(
+      server.received.map((r) => r.searchParams.chunkIndex),
+      ['1', '2', '3']
+    );
+    assert.deepEqual(
+      server.received.map((r) => r.searchParams.totalChunks),
+      ['3', '3', '3']
+    );
+
+    const firstChunk = JSON.parse(server.received[0].rawBody);
+    const firstTestResults = firstChunk.suites[0].specs[0].tests[0].results;
+    assert.equal(firstTestResults.length, 2, 'retry attempts must be preserved');
+    assert.equal(firstTestResults[0].status, 'failed');
+    assert.equal(firstTestResults[1].status, 'passed');
+    assert.equal(firstTestResults[1].retry, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('7. Universal CLI (cli.mjs) auto-detects GitLab CI env and uploads via real HTTP', async () => {
+  const token = 'fqa_gitlab_secret_abcdef0123';
+  const server = await startMockForgeServer(token);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'forgeqa-cli-'));
+  const reportPath = path.join(tmpDir, 'gl-results.json');
+
+  fs.writeFileSync(
+    reportPath,
+    JSON.stringify({
+      suites: [
+        {
+          title: 'gitlab-smoke.spec.ts',
+          specs: [
+            {
+              title: 'verifies invoice API @SAM1-7',
+              tests: [
+                {
+                  results: [
+                    {
+                      status: 'passed',
+                      duration: 420,
+                      attachments: [{ name: 'trace', path: 'https://gitlab.example.com/artifacts/trace.zip' }]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }),
+    'utf8'
+  );
+
+  try {
+    const res = await runCli(
+      ['--url', server.url, '--token', token, '--project', 'SAM1', '--report', reportPath],
+      {
+        GITLAB_CI: 'true',
+        CI_COMMIT_REF_NAME: 'release/v1.5',
+        CI_COMMIT_SHA: 'gl99887766',
+        CI_PIPELINE_IID: '512',
+        CI_PIPELINE_URL: 'https://gitlab.example.com/acme/web/-/pipelines/512',
+        CI_PROJECT_PATH: 'acme/web'
+      }
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.statusCode, 200);
+    assert.equal(server.received.length, 1);
+    assert.equal(server.received[0].searchParams.branch, 'release/v1.5');
+    assert.equal(server.received[0].searchParams.commitSha, 'gl99887766');
+    assert.equal(server.received[0].searchParams.runName, 'GitLab CI #512');
+
+    const body = JSON.parse(server.received[0].rawBody);
+    assert.equal(body.forgeqaMeta.runUrl, 'https://gitlab.example.com/acme/web/-/pipelines/512');
+    assert.equal(
+      body.suites[0].specs[0].tests[0].results[0].attachments[0].path,
+      'https://gitlab.example.com/artifacts/trace.zip'
+    );
+  } finally {
+    await server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
